@@ -6,6 +6,21 @@ const router = express.Router();
 
 router.use(authMiddleware);
 
+const ALLOWED_SAVINGS_EMAILS = new Set(
+  (process.env.SAVINGS_ALLOWED_EMAIL || 'nssomen@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+router.use((req, res, next) => {
+  const email = (req.user?.email || '').trim().toLowerCase();
+  if (!ALLOWED_SAVINGS_EMAILS.has(email)) {
+    return res.status(403).json({ message: 'Access denied' });
+  }
+  return next();
+});
+
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 function roundMoney(value) {
