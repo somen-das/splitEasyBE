@@ -1,0 +1,53 @@
+name: Backend CI/CD
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: backend-cicd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Syntax, Unit & Smoke Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run checks
+        env:
+          JWT_SECRET: ci-smoke-test-secret
+          FRONTEND_URL: http://localhost:3000
+          NODE_ENV: test
+        run: npm test
+
+  deploy:
+    name: Deploy Backend
+    needs: test
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger backend deploy hook (Render / Railway)
+        env:
+          BACKEND_HOOK: ${{ secrets.BACKEND_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$BACKEND_HOOK" ]; then
+            echo "BACKEND_DEPLOY_HOOK_URL secret is not set yet — skipping deploy."
+            exit 0
+          fi
+          curl -fsS -X POST "$BACKEND_HOOK"
+          echo "Backend deployment triggered."
