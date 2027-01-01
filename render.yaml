@@ -37,4 +37,4 @@ services:
       - key: VAPID_SUBJECT
         sync: false
       - key: SAVINGS_ALLOWED_EMAIL
-        value: nssomen@gmail.com
+        value: nssomen@gmail.com,baishalipandit123@gmail.com

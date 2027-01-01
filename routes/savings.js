@@ -7,7 +7,7 @@ const router = express.Router();
 router.use(authMiddleware);
 
 const ALLOWED_SAVINGS_EMAILS = new Set(
-  (process.env.SAVINGS_ALLOWED_EMAIL || 'nssomen@gmail.com')
+  (process.env.SAVINGS_ALLOWED_EMAIL || 'nssomen@gmail.com,baishalipandit123@gmail.com')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean)
