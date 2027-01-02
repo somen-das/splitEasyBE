@@ -10,7 +10,7 @@ const notificationSchema = new mongoose.Schema({
   groupId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Group',
-    required: true,
+    default: null,
   },
   groupTitle: {
     type: String,
@@ -27,6 +27,7 @@ const notificationSchema = new mongoose.Schema({
       'MEMBER_JOINED',
       'TRIP_CLOSED',
       'GROUP_INVITE',
+      'SAVINGS_REMINDER',
     ],
     required: true,
   },
@@ -74,7 +75,7 @@ notificationSchema.index({ userId: 1, isRead: 1 });
 notificationSchema.methods.toClientJSON = function toClientJSON() {
   return {
     _id: this._id.toString(),
-    groupId: this.groupId.toString(),
+    groupId: this.groupId ? this.groupId.toString() : '',
     groupTitle: this.groupTitle || '',
     type: this.type,
     title: this.title,

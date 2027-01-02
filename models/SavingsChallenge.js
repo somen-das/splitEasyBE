@@ -60,6 +60,10 @@ const savingsChallengeSchema = new mongoose.Schema({
     type: [completedDaySchema],
     default: [],
   },
+  lastReminderSentAt: {
+    type: Date,
+    default: null,
+  },
   updatedAt: {
     type: Date,
     default: Date.now,

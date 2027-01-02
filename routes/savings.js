@@ -1,10 +1,11 @@
+const crypto = require('crypto');
 const express = require('express');
+const User = require('../models/User');
 const SavingsChallenge = require('../models/SavingsChallenge');
 const authMiddleware = require('../middleware/auth');
+const { notifySavingsReminder } = require('../utils/notify');
 
 const router = express.Router();
-
-router.use(authMiddleware);
 
 const ALLOWED_SAVINGS_EMAILS = new Set(
   (process.env.SAVINGS_ALLOWED_EMAIL || 'nssomen@gmail.com,baishalipandit123@gmail.com')
@@ -12,6 +13,169 @@ const ALLOWED_SAVINGS_EMAILS = new Set(
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean)
 );
+
+const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+const REMINDER_START_MINUTES = 18 * 60; // 6:00 PM IST
+const REMINDER_END_MINUTES = 22 * 60 + 10; // 10:00 PM IST (10-min jitter buffer)
+const REMINDER_COOLDOWN_MS = 25 * 60 * 1000; // prevents duplicate alerts within 30-min cadence
+
+function verifyCronSecret(req) {
+  const configured = (process.env.CRON_SECRET || '').trim();
+  if (!configured || configured.startsWith('replace-with-')) {
+    return {
+      ok: false,
+      status: 503,
+      message: 'CRON_SECRET is not configured on the server.',
+    };
+  }
+
+  const headerVal = typeof req.headers['x-cron-secret'] === 'string'
+    ? req.headers['x-cron-secret'].trim()
+    : '';
+  const authHeader = typeof req.headers.authorization === 'string'
+    ? req.headers.authorization.trim()
+    : '';
+  const bearerVal = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const provided = headerVal || bearerVal;
+
+  if (!provided) {
+    return { ok: false, status: 401, message: 'Unauthorized cron request.' };
+  }
+
+  const expectedBuf = Buffer.from(configured, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (
+    expectedBuf.length !== providedBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, providedBuf)
+  ) {
+    return { ok: false, status: 401, message: 'Unauthorized cron request.' };
+  }
+
+  return { ok: true };
+}
+
+function getIstScheduleInfo(now = new Date()) {
+  const shifted = new Date(now.getTime() + IST_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = shifted.getUTCMonth();
+  const day = shifted.getUTCDate();
+  const hour = shifted.getUTCHours();
+  const minute = shifted.getUTCMinutes();
+  const minutesOfDay = hour * 60 + minute;
+
+  const istDate = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const istTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const inWindow =
+    minutesOfDay >= REMINDER_START_MINUTES && minutesOfDay <= REMINDER_END_MINUTES;
+  const todayMorningStartUtcMs = Date.UTC(year, month, day, 6, 0, 0) - IST_OFFSET_MS;
+
+  return {
+    istDate,
+    istTime,
+    inWindow,
+    todayMorningStartUtcMs,
+  };
+}
+
+function isSavedTodayIst(savedAt, now = new Date()) {
+  if (!savedAt) return false;
+  const savedDate = new Date(savedAt);
+  if (Number.isNaN(savedDate.getTime())) return false;
+  return getIstScheduleInfo(savedDate).istDate === getIstScheduleInfo(now).istDate;
+}
+
+// POST /api/savings/reminders/dispatch
+// Triggered every 30 min (6:00 PM - 10:00 PM IST) by an external scheduler (e.g. cron-job.org).
+router.post('/reminders/dispatch', async (req, res, next) => {
+  try {
+    const authCheck = verifyCronSecret(req);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ message: authCheck.message });
+    }
+
+    const now = new Date();
+    const nowMs = now.getTime();
+    const schedule = getIstScheduleInfo(now);
+
+    if (!schedule.inWindow) {
+      return res.status(200).json({
+        skipped: true,
+        reason: 'outside_reminder_window',
+        istDate: schedule.istDate,
+        istTime: schedule.istTime,
+        window: '18:00-22:00 IST',
+        sentCount: 0,
+      });
+    }
+
+    const users = await User.find({ email: { $in: [...ALLOWED_SAVINGS_EMAILS] } })
+      .select('_id email name')
+      .lean();
+
+    let sentCount = 0;
+    const results = [];
+
+    for (const user of users) {
+      const challenge = await SavingsChallenge.findOne({ userId: user._id })
+        .select('goalName completedDays lastReminderSentAt')
+        .lean();
+
+      const hasSavedToday = (challenge?.completedDays || []).some((entry) => {
+        if (!entry?.savedAt) return false;
+        return new Date(entry.savedAt).getTime() >= schedule.todayMorningStartUtcMs;
+      });
+
+      if (hasSavedToday) {
+        results.push({ userId: user._id.toString(), status: 'already_saved_today' });
+        continue;
+      }
+
+      if (
+        challenge?.lastReminderSentAt &&
+        nowMs - new Date(challenge.lastReminderSentAt).getTime() < REMINDER_COOLDOWN_MS
+      ) {
+        results.push({ userId: user._id.toString(), status: 'cooldown' });
+        continue;
+      }
+
+      await SavingsChallenge.findOneAndUpdate(
+        { userId: user._id },
+        { $set: { lastReminderSentAt: now } },
+        { upsert: true, setDefaultsOnInsert: true }
+      );
+
+      const goalLabel = challenge?.goalName || '365-Day Savings Goal';
+      const outcome = await notifySavingsReminder({
+        userId: user._id,
+        title: '365-Day Savings Reminder',
+        body: `You haven't marked today's savings for "${goalLabel}" yet. Tap to save one day!`,
+      });
+
+      if (outcome.ok) {
+        sentCount += 1;
+        results.push({ userId: user._id.toString(), status: 'sent' });
+      } else {
+        results.push({ userId: user._id.toString(), status: 'error' });
+      }
+    }
+
+    return res.status(200).json({
+      skipped: false,
+      istDate: schedule.istDate,
+      istTime: schedule.istTime,
+      window: '18:00-22:00 IST',
+      checkedUsers: users.length,
+      sentCount,
+      results,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.use(authMiddleware);
 
 router.use((req, res, next) => {
   const email = (req.user?.email || '').trim().toLowerCase();
@@ -182,13 +346,16 @@ router.put('/settings', async (req, res, next) => {
       doc.reverseOrder = req.body.reverseOrder;
     }
 
-    // Optional: re-sync completed day amounts to match updated schedule when explicitly requested
+    // Optional: re-sync completed day amounts for TODAY's entries only (past saved days stay locked)
     if (req.body.recalculateSaved === true) {
-      doc.completedDays = doc.completedDays.map((entry) => ({
-        day: entry.day,
-        amount: getDayAmount(entry.day, doc.startAmount, doc.dailyStep, doc.reverseOrder),
-        savedAt: entry.savedAt,
-      }));
+      doc.completedDays = doc.completedDays.map((entry) => {
+        if (!isSavedTodayIst(entry.savedAt)) return entry;
+        return {
+          day: entry.day,
+          amount: getDayAmount(entry.day, doc.startAmount, doc.dailyStep, doc.reverseOrder),
+          savedAt: entry.savedAt,
+        };
+      });
     }
 
     doc.updatedAt = new Date();
@@ -213,6 +380,12 @@ router.post('/days/:day/toggle', async (req, res, next) => {
     let saved = false;
 
     if (existingIndex >= 0) {
+      const existingEntry = doc.completedDays[existingIndex];
+      if (!isSavedTodayIst(existingEntry.savedAt)) {
+        return res.status(403).json({
+          message: 'Past saved days are locked and can only be edited or removed on the same day (IST).',
+        });
+      }
       doc.completedDays.splice(existingIndex, 1);
       saved = false;
     } else {
@@ -281,6 +454,12 @@ router.post('/import', async (req, res, next) => {
 router.post('/reset', async (req, res, next) => {
   try {
     const doc = await getOrCreateChallenge(req.user._id);
+    const hasLockedPastDays = doc.completedDays.some((entry) => !isSavedTodayIst(entry.savedAt));
+    if (hasLockedPastDays) {
+      return res.status(403).json({
+        message: 'Reset is disabled because past saved days are locked.',
+      });
+    }
     doc.completedDays = [];
     if (req.body.resetSettings === true) {
       doc.goalName = 'My 365-Day Savings Goal';

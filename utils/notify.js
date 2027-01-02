@@ -124,4 +124,44 @@ async function notifyGroupInvites({ invites, group, actorId, actorName }) {
   }
 }
 
-module.exports = { notifyGroupUpdate, notifyGroupInvites };
+/**
+ * Sends a daily 365-day savings reminder to both the in-app notification bell
+ * (Socket.io + MongoDB) and device Web Push subscriptions.
+ */
+async function notifySavingsReminder({ userId, title, body }) {
+  try {
+    const uid = userId.toString();
+    const url = '/calculators/365-day-savings-challenge';
+
+    const notif = await Notification.create({
+      userId,
+      groupId: null,
+      groupTitle: '365-Day Savings',
+      type: 'SAVINGS_REMINDER',
+      title,
+      body,
+      url,
+      actorId: null,
+      isRead: false,
+    });
+
+    const io = getIO();
+    if (io) {
+      io.to(`user:${uid}`).emit('notification:new', notif.toClientJSON());
+    }
+
+    await sendPushToUsers([uid], {
+      title,
+      body,
+      url,
+      tag: 'savings-daily-reminder',
+    });
+
+    return { ok: true, notificationId: notif._id.toString() };
+  } catch (err) {
+    console.error('notifySavingsReminder error:', err?.message);
+    return { ok: false, error: err?.message || 'Failed to dispatch savings reminder' };
+  }
+}
+
+module.exports = { notifyGroupUpdate, notifyGroupInvites, notifySavingsReminder };
