@@ -3,9 +3,11 @@ const mongoose = require('mongoose');
 const Group = require('../models/Group');
 const Expense = require('../models/Expense');
 const SettlementPayment = require('../models/SettlementPayment');
+const NudgeLog = require('../models/NudgeLog');
 const User = require('../models/User');
 const authMiddleware = require('../middleware/auth');
-const { notifyGroupUpdate } = require('../utils/notify');
+const { ensureGroupMember, assertGroupActive } = require('../utils/groupAccess');
+const { notifyGroupUpdate, notifySettlementNudge } = require('../utils/notify');
 const {
   calculateEqualSplits,
   calculateSettlements,
@@ -17,39 +19,7 @@ const router = express.Router({ mergeParams: true });
 
 router.use(authMiddleware);
 
-async function ensureGroupMember(groupId, userId) {
-  if (!mongoose.Types.ObjectId.isValid(groupId)) {
-    const error = new Error('Invalid group ID');
-    error.statusCode = 400;
-    throw error;
-  }
-
-  const group = await Group.findById(groupId);
-  if (!group) {
-    const error = new Error('Group not found');
-    error.statusCode = 404;
-    throw error;
-  }
-
-  const isMember = group.members.some(
-    (member) => member.userId.toString() === userId.toString()
-  );
-  if (!isMember) {
-    const error = new Error('You are not a member of this group');
-    error.statusCode = 403;
-    throw error;
-  }
-
-  return group;
-}
-
-function assertGroupActive(group, action = 'modify this trip') {
-  if (group.status === 'closed') {
-    const error = new Error(`This trip is closed and read-only. You cannot ${action}.`);
-    error.statusCode = 403;
-    throw error;
-  }
-}
+const NUDGE_COOLDOWN_MS = 12 * 60 * 60 * 1000; // 12 hours per creditor->debtor->group
 
 async function getMembersForSettlement(group) {
   if (group.status === 'closed') {
@@ -437,6 +407,80 @@ router.delete('/settlements/:paymentId', async (req, res, next) => {
     return res.status(200).json({
       message: 'Payment undone',
       paymentId: existing._id.toString(),
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/groups/:groupId/settlements/nudge
+router.post('/settlements/nudge', async (req, res, next) => {
+  try {
+    const group = await ensureGroupMember(req.params.groupId, req.user._id);
+    assertGroupActive(group, 'send payment reminders');
+
+    const toUserId = req.body.toUserId ? String(req.body.toUserId) : '';
+    if (!mongoose.Types.ObjectId.isValid(toUserId)) {
+      return res.status(400).json({ message: 'Valid debtor user ID is required' });
+    }
+    if (toUserId === req.user._id.toString()) {
+      return res.status(400).json({ message: 'You cannot nudge yourself' });
+    }
+
+    const [members, expenses, payments] = await Promise.all([
+      getMembersForSettlement(group),
+      Expense.find({ groupId: group._id })
+        .populate('paidBy', 'name upiId')
+        .populate('splitBetween.userId', 'name upiId')
+        .lean(),
+      SettlementPayment.find({ groupId: group._id }).lean(),
+    ]);
+
+    const result = calculateSettlements(members, expenses, payments);
+    const matchingTx = result.transactions.find(
+      (tx) => tx.fromId === toUserId && tx.toId === req.user._id.toString()
+    );
+
+    if (!matchingTx) {
+      return res.status(409).json({
+        message: 'No pending payment found from this member to you.',
+      });
+    }
+
+    const now = new Date();
+    const existingNudge = await NudgeLog.findOne({
+      groupId: group._id,
+      fromUserId: req.user._id,
+      toUserId,
+    }).lean();
+
+    if (existingNudge && now.getTime() - new Date(existingNudge.lastNudgedAt).getTime() < NUDGE_COOLDOWN_MS) {
+      const hoursLeft = Math.max(
+        1,
+        Math.ceil((NUDGE_COOLDOWN_MS - (now.getTime() - new Date(existingNudge.lastNudgedAt).getTime())) / 3600000)
+      );
+      return res.status(429).json({
+        message: `You already nudged ${matchingTx.fromName.split(' ')[0]} recently. Try again in ~${hoursLeft}h.`,
+      });
+    }
+
+    await NudgeLog.findOneAndUpdate(
+      { groupId: group._id, fromUserId: req.user._id, toUserId },
+      { $set: { lastNudgedAt: now } },
+      { upsert: true, setDefaultsOnInsert: true }
+    );
+
+    const formattedAmount = Number(matchingTx.amount).toFixed(2).replace(/\.00$/, '');
+    await notifySettlementNudge({
+      group,
+      actorId: req.user._id,
+      recipientId: toUserId,
+      title: `Friendly Nudge · ${group.title}`,
+      body: `${req.user.name} reminded you about ₹${formattedAmount} pending. Tap to pay via UPI & boost your Settler Score!`,
+    });
+
+    return res.status(200).json({
+      message: `Sent a friendly reminder to ${matchingTx.fromName.split(' ')[0]}!`,
     });
   } catch (err) {
     return next(err);

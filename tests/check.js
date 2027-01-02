@@ -65,6 +65,75 @@ for (const b of after.balances) {
 assert.match(generateInviteCode(7), /^[A-HJ-NP-Z2-9]{7}$/);
 console.log('Settlement & invite code tests OK');
 
+// 2b. Unit test Daily Hub calculations (Safe-to-Spend, Streak, Mystery Save, Poll, Karma tier)
+const {
+  computePocketMetrics,
+  getEffectiveStreakState,
+  getDailyMysteryAmount,
+  getDailyPollTemplate,
+  toIstParts,
+} = require('../utils/dailyStats');
+const { getKarmaTier } = require('../utils/karma');
+
+const fixedNow = new Date('2027-01-10T10:00:00Z'); // 10 Jan 2027 15:30 IST (31-day month, 22 days left)
+const istNow = toIstParts(fixedNow);
+assert.equal(istNow.dateKey, '2027-01-10');
+assert.equal(istNow.daysInMonth, 31);
+assert.equal(istNow.daysRemainingInMonth, 22);
+
+const pocket = computePocketMetrics(
+  {
+    monthlyBudget: 9300, // base = 300/day
+    personalExpenses: [
+      { _id: 'e1', title: 'Chai', category: 'tea', amount: 100, dateKey: '2027-01-09', createdAt: fixedNow },
+      { _id: 'e2', title: 'Lunch', category: 'food', amount: 150, dateKey: '2027-01-10', createdAt: fixedNow },
+    ],
+  },
+  fixedNow
+);
+assert.equal(pocket.baseDailyAllowance, 300);
+assert.equal(pocket.yesterdaySpent, 100);
+assert.equal(pocket.todaySpent, 150);
+assert.equal(pocket.monthSpent, 250);
+assert.equal(pocket.dailyAllowanceToday, Math.round((9200 / 22) * 100) / 100);
+assert.ok(pocket.rolloverBonus > 0, 'Rollover bonus should be positive when under-spent earlier');
+
+const streakYesterday = getEffectiveStreakState(
+  {
+    currentStreak: 5,
+    longestStreak: 7,
+    lastCheckInDate: '2027-01-09',
+    freezeMonth: '2027-01',
+    freezesRemaining: 2,
+    checkInHistory: [{ dateKey: '2027-01-09', mode: 'logged_all' }],
+  },
+  fixedNow
+);
+assert.equal(streakYesterday.currentStreak, 5);
+assert.equal(streakYesterday.checkedInToday, false);
+assert.equal(streakYesterday.canUseFreeze, false);
+
+const streakFreezeReady = getEffectiveStreakState(
+  {
+    currentStreak: 6,
+    longestStreak: 6,
+    lastCheckInDate: '2027-01-08',
+    freezeMonth: '2027-01',
+    freezesRemaining: 1,
+    checkInHistory: [],
+  },
+  fixedNow
+);
+assert.equal(streakFreezeReady.currentStreak, 0);
+assert.equal(streakFreezeReady.canUseFreeze, true);
+
+const m1 = getDailyMysteryAmount('user123', '2027-01-10');
+assert.equal(m1, getDailyMysteryAmount('user123', '2027-01-10'));
+assert.ok(m1 >= 10 && m1 <= 75);
+assert.ok(getDailyPollTemplate('2027-01-10').options.length >= 2);
+assert.equal(getKarmaTier(95).tier, 'Gold Settler');
+console.log('Daily Hub & Karma tests OK');
+
 // 3. HTTP smoke test (health, CORS allow/block, 401 guards, 404) without requiring live MongoDB
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'ci-smoke-test-secret';
 process.env.FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
@@ -101,6 +170,7 @@ function httpGet(server, pathStr, headers = {}) {
       '/api/notifications',
       '/api/invites/pending',
       '/api/savings',
+      '/api/daily',
       '/api/push/public-key',
     ]) {
       const res = await httpGet(server, protectedPath);

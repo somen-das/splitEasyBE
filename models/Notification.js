@@ -28,6 +28,8 @@ const notificationSchema = new mongoose.Schema({
       'TRIP_CLOSED',
       'GROUP_INVITE',
       'SAVINGS_REMINDER',
+      'SETTLEMENT_NUDGE',
+      'DAILY_PULSE_REMINDER',
     ],
     required: true,
   },

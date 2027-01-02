@@ -125,23 +125,31 @@ async function notifyGroupInvites({ invites, group, actorId, actorName }) {
 }
 
 /**
- * Sends a daily 365-day savings reminder to both the in-app notification bell
- * (Socket.io + MongoDB) and device Web Push subscriptions.
+ * Dispatches a direct in-app notification + Socket.io event + Web Push alert
+ * to a single user.
  */
-async function notifySavingsReminder({ userId, title, body }) {
+async function dispatchDirectNotification({
+  userId,
+  groupId = null,
+  groupTitle = '',
+  type,
+  title,
+  body,
+  url,
+  actorId = null,
+  tag,
+}) {
   try {
     const uid = userId.toString();
-    const url = '/calculators/365-day-savings-challenge';
-
     const notif = await Notification.create({
       userId,
-      groupId: null,
-      groupTitle: '365-Day Savings',
-      type: 'SAVINGS_REMINDER',
+      groupId,
+      groupTitle,
+      type,
       title,
       body,
       url,
-      actorId: null,
+      actorId,
       isRead: false,
     });
 
@@ -154,14 +162,72 @@ async function notifySavingsReminder({ userId, title, body }) {
       title,
       body,
       url,
-      tag: 'savings-daily-reminder',
+      groupId: groupId ? groupId.toString() : undefined,
+      tag,
     });
 
     return { ok: true, notificationId: notif._id.toString() };
   } catch (err) {
-    console.error('notifySavingsReminder error:', err?.message);
-    return { ok: false, error: err?.message || 'Failed to dispatch savings reminder' };
+    console.error(`dispatchDirectNotification (${type}) error:`, err?.message);
+    return { ok: false, error: err?.message || 'Failed to dispatch notification' };
   }
 }
 
-module.exports = { notifyGroupUpdate, notifyGroupInvites, notifySavingsReminder };
+/**
+ * Sends a daily 365-day savings reminder to both the in-app notification bell
+ * (Socket.io + MongoDB) and device Web Push subscriptions.
+ */
+async function notifySavingsReminder({ userId, title, body }) {
+  return dispatchDirectNotification({
+    userId,
+    groupId: null,
+    groupTitle: '365-Day Savings',
+    type: 'SAVINGS_REMINDER',
+    title,
+    body,
+    url: '/calculators/365-day-savings-challenge',
+    tag: 'savings-daily-reminder',
+  });
+}
+
+/**
+ * Sends a daily check-in / Safe-to-Spend reminder to bring users back daily.
+ */
+async function notifyDailyReminder({ userId, title, body }) {
+  return dispatchDirectNotification({
+    userId,
+    groupId: null,
+    groupTitle: 'Daily Hub',
+    type: 'DAILY_PULSE_REMINDER',
+    title,
+    body,
+    url: '/daily',
+    tag: 'daily-hub-reminder',
+  });
+}
+
+/**
+ * Sends a friendly payment reminder nudge from creditor to debtor inside a group.
+ */
+async function notifySettlementNudge({ group, actorId, recipientId, title, body }) {
+  const gid = group._id.toString();
+  return dispatchDirectNotification({
+    userId: recipientId,
+    groupId: group._id,
+    groupTitle: group.title,
+    type: 'SETTLEMENT_NUDGE',
+    title,
+    body,
+    url: `/group/${gid}`,
+    actorId,
+    tag: `nudge-${gid}-${actorId.toString()}`,
+  });
+}
+
+module.exports = {
+  notifyGroupUpdate,
+  notifyGroupInvites,
+  notifySavingsReminder,
+  notifyDailyReminder,
+  notifySettlementNudge,
+};

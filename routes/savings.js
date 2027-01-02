@@ -1,8 +1,8 @@
-const crypto = require('crypto');
 const express = require('express');
 const User = require('../models/User');
 const SavingsChallenge = require('../models/SavingsChallenge');
 const authMiddleware = require('../middleware/auth');
+const { verifyCronSecret } = require('../utils/cronAuth');
 const { notifySavingsReminder } = require('../utils/notify');
 
 const router = express.Router();
@@ -18,43 +18,6 @@ const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 const REMINDER_START_MINUTES = 18 * 60; // 6:00 PM IST
 const REMINDER_END_MINUTES = 22 * 60 + 10; // 10:00 PM IST (10-min jitter buffer)
 const REMINDER_COOLDOWN_MS = 25 * 60 * 1000; // prevents duplicate alerts within 30-min cadence
-
-function verifyCronSecret(req) {
-  const configured = (process.env.CRON_SECRET || '').trim();
-  if (!configured || configured.startsWith('replace-with-')) {
-    return {
-      ok: false,
-      status: 503,
-      message: 'CRON_SECRET is not configured on the server.',
-    };
-  }
-
-  const headerVal = typeof req.headers['x-cron-secret'] === 'string'
-    ? req.headers['x-cron-secret'].trim()
-    : '';
-  const authHeader = typeof req.headers.authorization === 'string'
-    ? req.headers.authorization.trim()
-    : '';
-  const bearerVal = authHeader.toLowerCase().startsWith('bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const provided = headerVal || bearerVal;
-
-  if (!provided) {
-    return { ok: false, status: 401, message: 'Unauthorized cron request.' };
-  }
-
-  const expectedBuf = Buffer.from(configured, 'utf8');
-  const providedBuf = Buffer.from(provided, 'utf8');
-  if (
-    expectedBuf.length !== providedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, providedBuf)
-  ) {
-    return { ok: false, status: 401, message: 'Unauthorized cron request.' };
-  }
-
-  return { ok: true };
-}
 
 function getIstScheduleInfo(now = new Date()) {
   const shifted = new Date(now.getTime() + IST_OFFSET_MS);
